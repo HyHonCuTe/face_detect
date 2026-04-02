@@ -11,6 +11,8 @@ from .attendance_service import (
 )
 from .config import (
     ALLOW_STABLE_RECOGNITION_SAVE,
+    ENABLE_FRAME_PREPROCESSING,
+    ENABLE_MULTI_EMBEDDINGS,
     FACE_MATCH_MARGIN,
     FACE_RECOGNITION_THRESHOLD,
     STABLE_RECOGNITION_MIN_FRAMES,
@@ -38,6 +40,40 @@ def _normalize_embedding(embedding):
 
 def _cosine_similarity(vector_a, vector_b):
     return float(np.dot(vector_a, vector_b) / ((np.linalg.norm(vector_a) + 1e-8) * (np.linalg.norm(vector_b) + 1e-8)))
+
+
+def _preprocess_frame(frame: np.ndarray) -> np.ndarray:
+    """Tien xu ly anh de tang do chinh xac nhan dang."""
+    if not ENABLE_FRAME_PREPROCESSING:
+        return frame
+
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_channel = clahe.apply(l_channel)
+
+    enhanced = cv2.merge([l_channel, a_channel, b_channel])
+    result = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
+
+    return result
+
+
+def _adjust_brightness(image: np.ndarray, factor: float) -> np.ndarray:
+    """Dieu chinh do sang cua anh."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hsv = hsv.astype(np.float32)
+    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * factor, 0, 255)
+    hsv = hsv.astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
+def _rotate_image(image: np.ndarray, angle: float) -> np.ndarray:
+    """Xoay anh theo goc chi dinh."""
+    h, w = image.shape[:2]
+    center = (w // 2, h // 2)
+    rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    return cv2.warpAffine(image, rotation_matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
 def initialize_face_analyzer():
@@ -87,14 +123,31 @@ def get_engine_status():
     }
 
 
-def _reference_embeddings(image):
+def _reference_embeddings(image: np.ndarray) -> List[np.ndarray]:
+    """Tao nhieu embeddings tu anh tham chieu de tang do chinh xac."""
     analyzer = get_face_analyzer()
     embeddings = []
-    for candidate in (image, cv2.flip(image, 1)):
-        faces = analyzer.get(candidate)
-        if len(faces) != 1:
+
+    if ENABLE_MULTI_EMBEDDINGS:
+        transformations = [
+            image,
+            cv2.flip(image, 1),
+            _adjust_brightness(image, 0.85),
+            _adjust_brightness(image, 1.15),
+            _rotate_image(image, -3),
+            _rotate_image(image, 3),
+        ]
+    else:
+        transformations = [image, cv2.flip(image, 1)]
+
+    for candidate in transformations:
+        try:
+            faces = analyzer.get(candidate)
+            if len(faces) == 1:
+                embeddings.append(_normalize_embedding(faces[0].normed_embedding))
+        except Exception:
             continue
-        embeddings.append(_normalize_embedding(faces[0].normed_embedding))
+
     return embeddings
 
 
@@ -117,7 +170,9 @@ def load_face_database(user_face_data) -> Tuple[Dict[str, Dict], Dict]:
             )
             continue
 
-        faces = analyzer.get(image)
+        preprocessed = _preprocess_frame(image)
+
+        faces = analyzer.get(preprocessed)
         if len(faces) != 1:
             invalid_references.append(
                 {
@@ -128,7 +183,7 @@ def load_face_database(user_face_data) -> Tuple[Dict[str, Dict], Dict]:
             )
             continue
 
-        embeddings = _reference_embeddings(image)
+        embeddings = _reference_embeddings(preprocessed)
         if not embeddings:
             invalid_references.append(
                 {
@@ -152,11 +207,29 @@ def load_face_database(user_face_data) -> Tuple[Dict[str, Dict], Dict]:
     return face_database, dataset_report
 
 
-def recognize_face(face_embedding, face_database: Optional[Dict[str, Dict]] = None):
+def _adaptive_threshold(face_crop: np.ndarray, base_threshold: float = FACE_RECOGNITION_THRESHOLD) -> float:
+    """Dieu chinh nguong nhan dang dua tren chat luong anh."""
+    if face_crop.size == 0:
+        return base_threshold + 0.05
+
+    gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
+    brightness = float(np.mean(gray))
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    if brightness < 50 or sharpness < 40:
+        return base_threshold + 0.08
+    elif brightness < 70 or sharpness < 60:
+        return base_threshold + 0.03
+
+    return base_threshold
+
+
+def recognize_face(face_embedding, face_database: Optional[Dict[str, Dict]] = None, threshold: Optional[float] = None):
     database = face_database if face_database is not None else _face_database
     if not database:
         return None, -1.0, -1.0
 
+    actual_threshold = threshold if threshold is not None else FACE_RECOGNITION_THRESHOLD
     normalized_embedding = _normalize_embedding(face_embedding)
     ranked_matches = []
 
@@ -172,7 +245,7 @@ def recognize_face(face_embedding, face_database: Optional[Dict[str, Dict]] = No
     best_score, _, best_data = ranked_matches[0]
     second_best_score = ranked_matches[1][0] if len(ranked_matches) > 1 else -1.0
 
-    if best_score < FACE_RECOGNITION_THRESHOLD:
+    if best_score < actual_threshold:
         return None, best_score, second_best_score
 
     if second_best_score >= 0 and (best_score - second_best_score) < FACE_MATCH_MARGIN:
@@ -206,6 +279,9 @@ def _draw_label(frame, lines, left, top, color):
 
 
 def _can_save_from_stable_recognition(decision, similarity: float) -> bool:
+    if decision.anti_spoof is not None and not decision.anti_spoof.passed:
+        return False
+
     return (
         ALLOW_STABLE_RECOGNITION_SAVE
         and similarity >= STABLE_RECOGNITION_MIN_SCORE
@@ -219,12 +295,14 @@ def process_frame(frame, face_database: Optional[Dict[str, Dict]] = None):
     display_frame = frame.copy()
     recognized_users: List[Dict] = []
 
+    processed_frame = _preprocess_frame(frame)
+
     try:
-        faces = analyzer.get(frame)
+        faces = analyzer.get(processed_frame)
     except Exception as exc:
         cv2.putText(
             display_frame,
-            f"Recognition error: {exc}",
+            f"Loi nhan dang: {exc}",
             (20, 30),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.7,
@@ -236,15 +314,18 @@ def process_frame(frame, face_database: Optional[Dict[str, Dict]] = None):
     for face in faces:
         left, top, right, bottom = _clip_bbox(face.bbox, frame.shape)
         face_crop = frame[top:bottom, left:right]
+
+        adaptive_thresh = _adaptive_threshold(face_crop)
+
         match_info, best_score, second_best_score = recognize_face(
-            face.normed_embedding, database
+            face.normed_embedding, database, threshold=adaptive_thresh
         )
 
         if match_info is None:
             color = (0, 0, 255)
             label_lines = [
-                f"Unknown | score {best_score:.2f}",
-                "No confident employee match",
+                f"Khong nhan dien | score {best_score:.2f}",
+                "Khong tim thay nhan vien",
             ]
             cv2.rectangle(display_frame, (left, top), (right, bottom), color, 2)
             _draw_label(display_frame, label_lines, left, top, color)
@@ -284,7 +365,7 @@ def process_frame(frame, face_database: Optional[Dict[str, Dict]] = None):
                     }
                 )
                 if save_from_stable_recognition and not decision.passed:
-                    status_message = "Saved from stable recognition"
+                    status_message = "Da luu (stable)"
                     color = (0, 200, 120)
                 else:
                     status_message = attendance_event["event"]
@@ -293,7 +374,7 @@ def process_frame(frame, face_database: Optional[Dict[str, Dict]] = None):
                 check_out_at = attendance_event["check_out_at"][11:16]
             else:
                 wait_seconds = seconds_until_next_save(match_info["user_id"])
-                status_message = f"Saved, wait {wait_seconds:.0f}s"
+                status_message = f"Da luu, cho {wait_seconds:.0f}s"
                 color = (255, 180, 0)
                 check_in_at = "--:--"
                 check_out_at = "--:--"
@@ -303,9 +384,15 @@ def process_frame(frame, face_database: Optional[Dict[str, Dict]] = None):
             check_in_at = "--:--"
             check_out_at = "--:--"
 
+        anti_spoof_info = ""
+        if decision.anti_spoof is not None:
+            if not decision.anti_spoof.passed:
+                anti_spoof_info = f" | AS:{decision.anti_spoof.texture_score:.1f}/{decision.anti_spoof.depth_score:.1f}"
+                color = (0, 0, 255)
+
         label_lines = [
             f"{match_info['user_id']} | {match_info['name']}",
-            f"score {best_score:.2f} | live {decision.score:.2f}",
+            f"score {best_score:.2f} | live {decision.score:.2f}{anti_spoof_info}",
             f"{status_message} | in {check_in_at} | out {check_out_at}",
         ]
         if second_best_score >= 0:
@@ -322,9 +409,15 @@ def recognize_uploaded_image(image, face_database: Optional[Dict[str, Dict]] = N
     database = face_database if face_database is not None else _face_database
     results = []
 
-    for face in analyzer.get(image):
+    preprocessed = _preprocess_frame(image)
+
+    for face in analyzer.get(preprocessed):
+        left, top, right, bottom = _clip_bbox(face.bbox, image.shape)
+        face_crop = image[top:bottom, left:right]
+        adaptive_thresh = _adaptive_threshold(face_crop)
+
         match_info, best_score, second_best_score = recognize_face(
-            face.normed_embedding, database
+            face.normed_embedding, database, threshold=adaptive_thresh
         )
         results.append(
             {
@@ -332,7 +425,8 @@ def recognize_uploaded_image(image, face_database: Optional[Dict[str, Dict]] = N
                 "match": match_info,
                 "similarity": round(best_score, 4),
                 "second_best_similarity": round(second_best_score, 4),
-                "live_check": "Static upload only tests recognition, not liveness.",
+                "adaptive_threshold": round(adaptive_thresh, 4),
+                "live_check": "Anh tinh chi kiem tra nhan dang, khong kiem tra liveness.",
             }
         )
 
