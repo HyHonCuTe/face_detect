@@ -1,0 +1,12 @@
+__pycache__/
+app/__pycache__/
+.venv/
+.vscode/
+dataset/*
+!dataset/.gitkeep
+attendance_logs/*.csv
+*.db-journal
+attendance_runtime*.db
+attendance_runtime*.db-journal
+probe_write.txt
+dataset/
